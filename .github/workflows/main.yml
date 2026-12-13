@@ -1,0 +1,175 @@
+
+name: Build REDLINE 2.10.0 for Windows
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'src/**'
+      - 'electron/**'
+      - 'tests/**'
+      - 'scripts/**'
+      - 'public/**'
+      - 'assets/**'
+      - 'index.html'
+      - 'vite.config.js'
+      - 'README.md'
+      - 'CHANGELOG-*.md'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build REDLINE 2.10.0+
+    runs-on: windows-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Find and validate source project
+        id: source
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $workspace = $env:GITHUB_WORKSPACE
+          $minimumVersion = [version]'2.10.0'
+          $projectDir = $null
+
+          if (Test-Path -LiteralPath (Join-Path $workspace 'package.json') -PathType Leaf) {
+            $rootPackage = Get-Content -LiteralPath (Join-Path $workspace 'package.json') -Raw | ConvertFrom-Json
+            if ([version]$rootPackage.version -ge $minimumVersion) {
+              $projectDir = $workspace
+              Write-Host "Using source at repository root, version $($rootPackage.version)."
+            }
+          }
+
+          if (-not $projectDir) {
+            $zipFiles = @(Get-ChildItem -LiteralPath $workspace -Filter '*.zip' -File -Recurse -Force | Where-Object {
+              $_.FullName -notmatch '[\\/](\.git|node_modules|release|redline-artifacts)[\\/]'
+            })
+
+            $candidates = @(
+              foreach ($file in $zipFiles) {
+                $match = [regex]::Match($file.BaseName, '^REDLINE-Performance-(?<version>\d+\.\d+\.\d+)(?:-|$)', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+                if ($match.Success) {
+                  [pscustomobject]@{ File = $file; Version = [version]$match.Groups['version'].Value }
+                }
+              }
+            )
+
+            $qualifying = @($candidates | Where-Object { $_.Version -ge $minimumVersion })
+
+            if ($qualifying.Count -eq 0) {
+              $found = if ($zipFiles.Count) { ($zipFiles | ForEach-Object { " - $($_.FullName)" }) -join "`n" } else { ' - No ZIP files found.' }
+              throw "REDLINE 2.10.0 or newer source was not found. Commit the project at repository root or add REDLINE-Performance-2.10.0-*.zip.`nZIPs found:`n$found"
+            }
+
+            $latestVersion = ($qualifying | Sort-Object Version -Descending | Select-Object -First 1).Version
+            $latest = @($qualifying | Where-Object { $_.Version -eq $latestVersion })
+
+            if ($latest.Count -ne 1) {
+              throw "More than one ZIP has newest version $latestVersion. Keep only one REDLINE ZIP for that version."
+            }
+
+            $extractDir = Join-Path $env:RUNNER_TEMP 'redline-source'
+            if (Test-Path -LiteralPath $extractDir) { Remove-Item -LiteralPath $extractDir -Recurse -Force }
+            New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+            Expand-Archive -LiteralPath $latest[0].File.FullName -DestinationPath $extractDir -Force
+
+            $packages = @(Get-ChildItem -LiteralPath $extractDir -Filter 'package.json' -File -Recurse -Force)
+            if ($packages.Count -ne 1) {
+              throw "Expected exactly one package.json inside source ZIP; found $($packages.Count)."
+            }
+
+            $projectDir = $packages[0].Directory.FullName
+          }
+
+          $packagePath = Join-Path $projectDir 'package.json'
+          $package = Get-Content -LiteralPath $packagePath -Raw | ConvertFrom-Json
+
+          if ([version]$package.version -lt $minimumVersion) {
+            throw "Project package version $($package.version) is below 2.10.0."
+          }
+
+          foreach ($required in @('electron/main.cjs','electron/game-optimizations.cjs','electron/game-engine-analysis.cjs','electron/cache-maintenance.cjs','src/main.jsx','vite.config.js')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $projectDir $required) -PathType Leaf)) {
+              throw "Missing required file: $required"
+            }
+          }
+
+          $distScript = $package.scripts.PSObject.Properties['dist:win']
+          if ($null -eq $distScript -or [string]::IsNullOrWhiteSpace([string]$distScript.Value)) {
+            throw 'package.json does not define dist:win.'
+          }
+
+          "project_dir=$projectDir" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$($package.version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Install dependencies and build
+        shell: pwsh
+        env:
+          PROJECT_DIR: ${{ steps.source.outputs.project_dir }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $projectDir = $env:PROJECT_DIR
+
+          if (-not $projectDir -or -not (Test-Path -LiteralPath (Join-Path $projectDir 'package.json'))) {
+            throw 'Invalid project directory.'
+          }
+
+          Push-Location -LiteralPath $projectDir
+          try {
+            npm install --no-audit --no-fund --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "npm install failed with exit code $LASTEXITCODE"
+            }
+
+            npm run dist:win
+            if ($LASTEXITCODE -ne 0) {
+              throw "npm run dist:win failed with exit code $LASTEXITCODE"
+            }
+
+            $release = Join-Path $projectDir 'release'
+            $executables = @(Get-ChildItem -LiteralPath $release -Filter '*.exe' -File)
+
+            if ($executables.Count -eq 0) {
+              throw 'No Windows executable was generated in release/.'
+            }
+
+            $artifactDir = Join-Path $env:GITHUB_WORKSPACE 'redline-artifacts'
+            if (Test-Path -LiteralPath $artifactDir) {
+              Remove-Item -LiteralPath $artifactDir -Recurse -Force
+            }
+
+            New-Item -ItemType Directory -Path $artifactDir -Force | Out-Null
+            foreach ($exe in $executables) {
+              Copy-Item -LiteralPath $exe.FullName -Destination $artifactDir -Force
+            }
+          }
+          finally {
+            Pop-Location
+          }
+
+      - name: Upload Windows executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: REDLINE-Performance-${{ steps.source.outputs.version }}-Windows
+          path: redline-artifacts/*.exe
+          if-no-files-found: error
+          retention-days: 14
